@@ -326,10 +326,10 @@ def cmd_status(args) -> None:
           f"{'running' if monitor else 'NOT RUNNING'}; "
           + (f"PAUSED since {time.strftime('%H:%M:%S', time.localtime(data['paused']['since']))}"
              if data["paused"] else "not paused"))
-    print(f"{'AGENT':<12}{'WT':>4}  {'CORES':<10}{'CPUS':<16}{'CPU 1m':>7}{'10m':>6}  {'GPU MiB':<12}{'PROCS':>6}  TITLE")
+    print(f"{'AGENT':<16}{'WT':>4}  {'CORES':<10}{'CPUS':<16}{'CPU 1m':>7}{'10m':>6}  {'GPU MiB':<12}{'PROCS':>6}  TITLE")
     for r in rows:
         cores = format_cpulist(r["cores"]) if r["cores"] else "idle-prio"
-        print(f"{r['agent']:<12}{r['weight']:>4g}  {cores:<10}{format_cpulist(r['cpus']):<16}"
+        print(f"{r['agent']:<16}{r['weight']:>4g}  {cores:<10}{format_cpulist(r['cpus']):<16}"
               f"{pct(r['util_1m']):>7}{pct(r['util_10m']):>6}  {r['gpu_used_mib']:>5}/{r['gpu_mib']:<6}"
               f"{r['procs']:>6}  {r['title']}")
     print(f"free cores: {format_cpulist(free)}")
