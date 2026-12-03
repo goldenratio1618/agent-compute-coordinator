@@ -32,6 +32,11 @@ def adopt_sessions(data: dict) -> list[str]:
         if not loose:
             continue
         err = system.move_pids(agent, system.session_unit(agent), loose)
+        if err and "No such process" in err:  # one exited meanwhile; retry with the survivors
+            loose = [p for p in loose if os.path.exists(f"/proc/{p}")]
+            err = system.move_pids(agent, system.session_unit(agent), loose) if loose else None
+        if not loose:
+            continue
         if err:
             notes.append(f"{agent}: could not adopt {len(loose)} processes: {err}")
         else:
