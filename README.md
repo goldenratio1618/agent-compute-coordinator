@@ -94,6 +94,24 @@ Thread-count variables are read once at start-up, so a job started before an
 allocation change keeps its old pool size. It still runs only on the new
 CPUs; restart it to resize the pool.
 
+## Claude plan usage
+
+`tools/claude_usage_wait.py` waits for Claude plan usage to cross a
+threshold, using the samples the Claude desktop app records about every 15
+minutes in `~/.config/Claude/plan-usage-history.json`. It prints one line and
+exits, so a coordinating agent can run it in the background and be woken only
+when it matters:
+
+```bash
+tools/claude_usage_wait.py --above 99   # exits once any limit window is >= 99%
+tools/claude_usage_wait.py --below 90   # exits once usage has reset
+tools/claude_usage_wait.py --show
+```
+
+It exits with status 2 if the samples stop arriving, because then usage can no
+longer be seen. It does not track per-model weekly limits, which the app does
+not record in that file.
+
 ## Limits
 
 - Only processes in agent slices are pinned. Other software (desktop, browser,
