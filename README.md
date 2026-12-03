@@ -1,0 +1,107 @@
+# acc — agent compute coordinator
+
+A small, dependency-free tool that shares one Linux machine's CPU cores and
+GPU memory between several coding agents (Claude Code sessions or any other
+process trees), with priorities, live reallocation and an instant `pause`.
+
+It exists because a batch scheduler such as Slurm is a poor fit for agents:
+agents run interactive commands rather than submitted jobs, running jobs
+cannot be resized, and "pause" means *free some cores for the human now*,
+not *suspend whole jobs*. `acc` does the mechanical part (pinning, freezing,
+revoking the GPU, measuring use); deciding who gets what and talking to the
+agents is left to a coordinator (a human or a coordinating agent).
+
+## Model
+
+- **Agents** are registered by name with a **weight** (priority) and,
+  optionally, a **session id**: the value of `CLAUDE_CODE_HOST_SESSION_ID` in
+  that Claude session's environment. Every process carrying that id, plus all
+  descendants, is moved into the agent's systemd slice `acc-<name>.slice`
+  automatically, including processes started later or after a session restart.
+- **Cores, not threads.** An agent always holds whole physical cores, i.e.
+  every hardware thread (hyperthread sibling) of each core. Core indices come
+  from `/sys/devices/system/cpu/*/topology`.
+- **Pinning** uses CPU affinity on every thread in the agent's slice, so
+  agents never share cores. This needs no root. A process an agent pins to a
+  *subset* of its own CPUs keeps that pinning.
+- An agent holding **0 cores** runs at idle priority (`CPUWeight=idle`) on
+  unallocated cores, or on all cores if none are free.
+- **GPU** memory is a per-agent budget in MiB. GPU processes of an agent whose
+  budget is 0 receive SIGTERM, then SIGKILL after a grace period. Exceeding a
+  non-zero budget is logged, not punished (consumer GPUs cannot enforce
+  VRAM limits).
+- **Pause** shrinks agents to `pause_keep_cores` cores in total (split by
+  weight, never growing anyone), revokes all GPU budgets, and freezes jobs
+  started with `acc run --on-pause freeze`. **Resume** restores the exact
+  pre-pause allocation.
+- A **monitor** (`acc-monitor.service`, a systemd user service) re-applies
+  everything every few seconds and records CPU and GPU use per agent.
+
+State lives in `~/.local/state/acc/` (`state.json`, `events.jsonl`,
+`usage.jsonl`); override it with `ACC_STATE_DIR`.
+
+## Install
+
+Requirements: Linux with cgroup v2 and systemd (user manager), Python 3.11+.
+`nvidia-smi` is optional and enables the GPU features.
+
+```bash
+git clone https://github.com/goldenratio1618/agent-compute-coordinator
+cd agent-compute-coordinator
+bin/acc install          # links ~/.local/bin/acc and starts acc-monitor.service
+python3 -m unittest discover -s tests
+```
+
+## Coordinator commands
+
+```bash
+acc agent add research --title "Research runs" --weight 60 --session local_...
+acc agent add game --title "Game dev" --weight 20 --session local_...
+acc rebalance --gpu      # split all cores (and the GPU pool) by weight
+acc status               # allocation, 1 min / 10 min utilization, GPU use
+acc top                  # live per-agent use plus the busiest unmanaged processes
+acc set game 1         # resize (shrink one agent before growing another)
+acc set training --cores 7-9
+acc gpu training 4096     # VRAM budget in MiB; 0 revokes GPU access
+acc pause                # free cores for the human; stop all agent GPU work
+acc resume
+acc log -n 50            # allocation, pause, adoption and GPU events
+acc policy pause_keep_cores 5
+acc agent set game --weight 30
+acc agent remove game
+```
+
+Reallocation is deliberately manual: a coordinator should check with the
+affected agents before shrinking them and tell them their new allocation.
+`acc status` and `acc top` show who is leaving compute idle.
+
+## Agent commands
+
+```bash
+acc mine                 # my cores, CPU ids, thread count, GPU budget, pause state
+acc mine --threads       # just the number, for sizing worker pools
+acc run --on-pause freeze -- python bench.py   # a job that should stop, not slow down, on pause
+```
+
+`acc run` puts the command in its own scope in the agent's slice, pins it,
+and sets `ACC_AGENT`, `ACC_CPUS`, `ACC_THREADS`, `ACC_GPU_MIB` and (unless
+already set) `OMP_NUM_THREADS` and similar variables. A job gets SIGTERM
+before losing GPU access, so long GPU jobs should checkpoint on SIGTERM.
+
+Thread-count variables are read once at start-up, so a job started before an
+allocation change keeps its old pool size. It still runs only on the new
+CPUs; restart it to resize the pool.
+
+## Limits
+
+- Only processes in agent slices are pinned. Other software (desktop, browser,
+  games) can still run on any core; `acc top` shows how much.
+- Freezing stops a job but not the wall clock: any timing that spans a pause is
+  invalid either way.
+- If your systemd delegates the `cpuset` controller to user managers, kernel
+  cpusets (`AllowedCPUs=`) would be a stricter alternative to affinity; most
+  distributions do not delegate it by default, and `acc` does not use it.
+
+## License
+
+MIT

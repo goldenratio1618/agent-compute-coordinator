@@ -1,0 +1,138 @@
+"""Reconcile the machine with the registry. Idempotent; run by the monitor
+every few seconds and by every CLI command that changes allocations."""
+
+from __future__ import annotations
+
+import os
+import signal
+import time
+
+from . import state as st
+from . import system
+from .plan import affinity_target
+
+
+def effective_cpus(data: dict, agent: str) -> set[int]:
+    """CPUs an agent may run on. An agent holding no cores runs at idle
+    priority on unallocated cores (or anywhere if every core is allocated)."""
+    cores = data["agents"][agent]["cores"]
+    if cores:
+        return system.cpus_of(cores)
+    allocated = {c for a in data["agents"].values() for c in a["cores"]}
+    spare = [c for c in range(len(system.core_map())) if c not in allocated]
+    return system.cpus_of(spare) if spare else system.all_cpus()
+
+
+def adopt_sessions(data: dict) -> list[str]:
+    """Move each agent's Claude session process tree into its slice."""
+    notes = []
+    sessions = {n: a["session"] for n, a in data["agents"].items() if a.get("session")}
+    for agent, pids in system.session_trees(sessions).items():
+        loose = sorted(p for p in pids if system.agent_of_pid(p) is None)
+        if not loose:
+            continue
+        err = system.move_pids(agent, system.session_unit(agent), loose)
+        if err:
+            notes.append(f"{agent}: could not adopt {len(loose)} processes: {err}")
+        else:
+            st.log_event("adopt", agent=agent, pids=len(loose))
+            notes.append(f"{agent}: adopted {len(loose)} session processes")
+    return notes
+
+
+def apply_affinity(data: dict) -> int:
+    """Pin every thread in each agent's slice to that agent's CPUs. Returns threads changed."""
+    everything = system.all_cpus()
+    changed = 0
+    for agent, a in data["agents"].items():
+        allowed = effective_cpus(data, agent)
+        previous = set(a["applied_cpus"]) if a.get("applied_cpus") is not None else None
+        for pid in system.cgroup_pids(system.slice_cgroup(agent)):
+            for tid in system.tasks(pid):
+                try:
+                    target = affinity_target(os.sched_getaffinity(tid), allowed, previous, everything)
+                    if target is not None:
+                        os.sched_setaffinity(tid, target)
+                        changed += 1
+                except OSError:
+                    pass  # thread exited
+        a["applied_cpus"] = sorted(allowed)
+        system.set_idle(agent, not a["cores"])
+    return changed
+
+
+def apply_freezing(data: dict, gpu_pids: set[int]) -> list[str]:
+    """Freeze `--on-pause freeze` jobs whose agent lost cores to a pause or holds
+    none; thaw everything else. A job still holding a revoked GPU process is
+    left running so it can receive SIGTERM and checkpoint."""
+    notes = []
+    snapshot = (data["paused"] or {}).get("snapshot", {})
+    for agent, a in data["agents"].items():
+        shrunk = agent in snapshot and len(a["cores"]) < len(snapshot[agent]["cores"])
+        for unit, policy, path in system.job_scopes(agent):
+            want = policy == "freeze" and (not a["cores"] or shrunk)
+            if want and a["gpu_mib"] == 0 and system.cgroup_pids(path) & gpu_pids:
+                want = False
+            if want != system.is_frozen(path):
+                err = system.freeze(unit, want)
+                verb = "freeze" if want else "thaw"
+                st.log_event(verb, agent=agent, unit=unit, error=err)
+                notes.append(f"{agent}: {verb} {unit}" + (f" failed: {err}" if err else ""))
+    return notes
+
+
+def gpu_usage(data: dict, procs: list[tuple[int, int]]) -> dict[str, list[tuple[int, int]]]:
+    """agent -> [(pid, MiB)] for GPU processes inside agent slices."""
+    out: dict[str, list[tuple[int, int]]] = {}
+    for pid, mib in procs:
+        agent = system.agent_of_pid(pid)
+        if agent in data["agents"]:
+            out.setdefault(agent, []).append((pid, mib))
+    return out
+
+
+class GpuEnforcer:
+    """Terminates GPU processes of agents whose VRAM budget is 0 (SIGTERM,
+    then SIGKILL after the grace period) and logs agents over budget."""
+
+    def __init__(self):
+        self.pending: dict[int, float] = {}   # pid -> SIGKILL deadline
+        self.warned: dict[str, float] = {}    # agent -> last over-budget warning
+
+    def step(self, data: dict, procs: list[tuple[int, int]], grace: float) -> list[str]:
+        notes, now = [], time.time()
+        live = {pid for pid, _ in procs}
+        self.pending = {p: d for p, d in self.pending.items() if p in live}
+        for agent, items in gpu_usage(data, procs).items():
+            budget = data["agents"][agent]["gpu_mib"]
+            used = sum(m for _, m in items)
+            if budget > 0:
+                if used > budget and now - self.warned.get(agent, 0) > 600:
+                    self.warned[agent] = now
+                    st.log_event("gpu_over_budget", agent=agent, used_mib=used, budget_mib=budget)
+                    notes.append(f"{agent}: using {used} MiB VRAM, budget {budget} MiB")
+                continue
+            for pid, _ in items:
+                sig = None
+                if pid not in self.pending:
+                    sig, self.pending[pid] = signal.SIGTERM, now + grace
+                elif now >= self.pending[pid]:
+                    sig = signal.SIGKILL
+                if sig is not None:
+                    try:
+                        os.kill(pid, sig)
+                    except OSError:
+                        continue
+                    st.log_event("gpu_signal", agent=agent, pid=pid, signal=sig.name)
+                    notes.append(f"{agent}: sent {sig.name} to GPU process {pid}")
+        return notes
+
+
+def reconcile(data: dict, gpu_procs: list[tuple[int, int]] | None = None) -> list[str]:
+    """One full pass except GPU termination (see GpuEnforcer)."""
+    if gpu_procs is None:
+        gpu_procs = system.gpu_processes()
+    notes = adopt_sessions(data)
+    apply_affinity(data)
+    notes += apply_freezing(data, {p for p, _ in gpu_procs})
+    return notes
