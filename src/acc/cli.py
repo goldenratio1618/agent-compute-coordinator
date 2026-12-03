@@ -288,7 +288,7 @@ def cmd_run(args) -> None:
 # ---------------------------------------------------------------- observe
 
 def utilization(samples: list[dict], agent: str, window: float, threads: int) -> float | None:
-    pts = [(s["t"], s["cpu"][agent]) for s in samples if agent in s.get("cpu", {})]
+    pts = [(s["t"], s["cpu"][agent]) for s in samples if s.get("cpu", {}).get(agent) is not None]
     if len(pts) < 2 or not threads:
         return None
     t1, u1 = pts[-1]

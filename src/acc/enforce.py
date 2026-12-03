@@ -35,6 +35,11 @@ def adopt_sessions(data: dict) -> list[str]:
         if err:
             notes.append(f"{agent}: could not adopt {len(loose)} processes: {err}")
         else:
+            # systemd moves processes asynchronously; wait so pinning sees them
+            deadline = time.time() + 2
+            while time.time() < deadline and any(system.agent_of_pid(p) is None and
+                                                 os.path.exists(f"/proc/{p}") for p in loose):
+                time.sleep(0.05)
             st.log_event("adopt", agent=agent, pids=len(loose))
             notes.append(f"{agent}: adopted {len(loose)} session processes")
     return notes
