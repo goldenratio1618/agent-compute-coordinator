@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -493,7 +492,7 @@ def cmd_install(args) -> None:
 Description=acc: agent compute coordinator monitor
 
 [Service]
-ExecStart={shutil.which('python3') or sys.executable} {REPO / 'bin/acc'} monitor
+ExecStart={REPO / 'bin/acc'} monitor
 Restart=always
 RestartSec=2
 
