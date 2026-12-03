@@ -91,6 +91,8 @@ def cmd_agent(args) -> None:
             st.log_event("agent_set", agent=args.name, title=a["title"], weight=a["weight"], session=a["session"])
         elif args.action == "remove":
             need_agent(data, args.name)
+            for loan in [x for x in data["loans"] if args.name in (x["lender"], x["borrower"])]:
+                print(enforce.end_loan(data, loan, f"agent {args.name} removed"))
             for pid in system.cgroup_pids(system.slice_cgroup(args.name)):
                 for tid in system.tasks(pid):
                     try:
@@ -170,6 +172,54 @@ def cmd_gpu(args) -> None:
               + (f" of {cap} MiB)" if cap else ")"))
         if cap and total > cap:
             print("warning: budgets exceed the card's memory")
+
+
+def parse_until(text: str) -> float:
+    """'HH:MM' (next occurrence, local time) or '+90m' / '+2h' -> epoch seconds."""
+    if text.startswith("+"):
+        unit = {"m": 60, "h": 3600}.get(text[-1])
+        if unit is None:
+            raise Fail("relative times look like +45m or +2h")
+        return time.time() + float(text[1:-1]) * unit
+    try:
+        hh, mm = (int(x) for x in text.split(":"))
+    except ValueError:
+        raise Fail("times look like 02:35, +45m or +2h") from None
+    now = time.localtime()
+    target = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, hh, mm, 0, 0, 0, -1))
+    return target if target > time.time() else target + 86400
+
+
+def fmt_time(ts: float) -> str:
+    return time.strftime("%H:%M", time.localtime(ts))
+
+
+def cmd_lend(args) -> None:
+    with st.locked() as data:
+        lender = need_agent(data, args.lender)
+        need_agent(data, args.borrower)
+        if data["paused"]:
+            raise Fail("paused: `acc resume` first")
+        if args.core not in lender["cores"]:
+            raise Fail(f"{args.lender} does not hold core {args.core}")
+        until = parse_until(args.until)
+        lender["cores"].remove(args.core)
+        borrower = data["agents"][args.borrower]
+        borrower["cores"] = sorted(borrower["cores"] + [args.core])
+        data["loans"].append({"core": args.core, "lender": args.lender,
+                              "borrower": args.borrower, "until": until})
+        st.log_event("loan", core=args.core, lender=args.lender, borrower=args.borrower, until=until)
+        print(f"core {args.core} lent by {args.lender} to {args.borrower} until {fmt_time(until)}")
+        finish(data)
+
+
+def cmd_return(args) -> None:
+    with st.locked() as data:
+        loan = next((x for x in data["loans"] if x["core"] == args.core), None)
+        if loan is None:
+            raise Fail(f"core {args.core} is not on loan")
+        print(enforce.end_loan(data, loan, "returned early"))
+        finish(data)
 
 
 # ---------------------------------------------------------------- pause
@@ -256,8 +306,10 @@ def cmd_mine(args) -> None:
     n = detect_agent(data, args.agent)
     a = data["agents"][n]
     cpus = enforce.effective_cpus(data, n)
+    loans = [x for x in data["loans"] if n in (x["lender"], x["borrower"])]
     info = {"agent": n, "cores": a["cores"], "cpus": sorted(cpus), "threads": len(cpus),
-            "idle_priority": not a["cores"], "gpu_mib": a["gpu_mib"], "paused": bool(data["paused"])}
+            "idle_priority": not a["cores"], "gpu_mib": a["gpu_mib"], "paused": bool(data["paused"]),
+            "loans": loans}
     if args.threads:
         print(len(cpus))
     elif args.json:
@@ -266,6 +318,8 @@ def cmd_mine(args) -> None:
         print(f"agent {n}: cores {format_cpulist(a['cores'])} = cpus {format_cpulist(cpus)} "
               f"({len(cpus)} threads{', idle priority' if not a['cores'] else ''}); "
               f"GPU budget {a['gpu_mib']} MiB; {'PAUSED' if data['paused'] else 'not paused'}")
+        for x in loans:
+            print(f"  core {x['core']} lent by {x['lender']} to {x['borrower']} until {fmt_time(x['until'])}")
 
 
 def cmd_run(args) -> None:
@@ -333,6 +387,8 @@ def cmd_status(args) -> None:
               f"{pct(r['util_1m']):>7}{pct(r['util_10m']):>6}  {r['gpu_used_mib']:>5}/{r['gpu_mib']:<6}"
               f"{r['procs']:>6}  {r['title']}")
     print(f"free cores: {format_cpulist(free)}")
+    for x in data["loans"]:
+        print(f"loan: core {x['core']} {x['lender']} -> {x['borrower']} until {fmt_time(x['until'])}")
 
 
 def proc_times() -> dict[int, tuple[int, str]]:
@@ -486,6 +542,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--gpu", action="store_true", help="also split the GPU pool by weight")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_rebalance)
+
+    s = sub.add_parser("lend", help="move one core to another agent until a deadline, then back automatically")
+    s.add_argument("lender")
+    s.add_argument("borrower")
+    s.add_argument("core", type=int)
+    s.add_argument("until", help="HH:MM local time, or +45m / +2h")
+    s.set_defaults(fn=cmd_lend)
+
+    s = sub.add_parser("return", help="end a loan now")
+    s.add_argument("core", type=int)
+    s.set_defaults(fn=cmd_return)
 
     s = sub.add_parser("gpu", help="set an agent's VRAM budget in MiB (0 revokes GPU access)")
     s.add_argument("name")

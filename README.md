@@ -62,6 +62,8 @@ acc status               # allocation, 1 min / 10 min utilization, GPU use
 acc top                  # live per-agent use plus the busiest unmanaged processes
 acc set game 1         # resize (shrink one agent before growing another)
 acc set training --cores 7-9
+acc lend research game 2 02:35   # core 2 goes to game, back to research at 02:35 (or +45m)
+acc return 2             # end a loan early
 acc gpu training 4096     # VRAM budget in MiB; 0 revokes GPU access
 acc pause                # free cores for the human; stop all agent GPU work
 acc resume

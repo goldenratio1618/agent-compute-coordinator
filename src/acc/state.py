@@ -32,7 +32,7 @@ def state_dir() -> Path:
 
 
 def empty() -> dict:
-    return {"version": 1, "policy": dict(DEFAULT_POLICY), "agents": {}, "paused": None}
+    return {"version": 1, "policy": dict(DEFAULT_POLICY), "agents": {}, "paused": None, "loans": []}
 
 
 def load() -> dict:
@@ -41,6 +41,7 @@ def load() -> dict:
         return empty()
     data = json.loads(path.read_text())
     data["policy"] = {**DEFAULT_POLICY, **data.get("policy", {})}
+    data.setdefault("loans", [])
     return data
 
 

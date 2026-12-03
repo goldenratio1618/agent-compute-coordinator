@@ -138,11 +138,38 @@ class GpuEnforcer:
         return notes
 
 
+def end_loan(data: dict, loan: dict, reason: str) -> str:
+    """Give a lent core back to its lender. During a pause the core returns in
+    the pre-pause snapshot, so `resume` restores it to the lender."""
+    core, lender, borrower = loan["core"], loan["lender"], loan["borrower"]
+    agents = data["agents"]
+    if borrower in agents and core in agents[borrower]["cores"]:
+        agents[borrower]["cores"].remove(core)
+    if data["paused"]:
+        snap = data["paused"]["snapshot"]
+        if borrower in snap and core in snap[borrower]["cores"]:
+            snap[borrower]["cores"].remove(core)
+        if lender in snap and core not in snap[lender]["cores"]:
+            snap[lender]["cores"] = sorted(snap[lender]["cores"] + [core])
+    elif lender in agents and not any(core in a["cores"] for a in agents.values()):
+        agents[lender]["cores"] = sorted(agents[lender]["cores"] + [core])
+    data["loans"].remove(loan)
+    st.log_event("loan_end", core=core, lender=lender, borrower=borrower, reason=reason)
+    return f"core {core} returned from {borrower} to {lender} ({reason})"
+
+
+def expire_loans(data: dict) -> list[str]:
+    now = time.time()
+    return [end_loan(data, loan, "expired") for loan in list(data.get("loans", []))
+            if loan["until"] <= now]
+
+
 def reconcile(data: dict, gpu_procs: list[tuple[int, int]] | None = None) -> list[str]:
     """One full pass except GPU termination (see GpuEnforcer)."""
     if gpu_procs is None:
         gpu_procs = system.gpu_processes()
-    notes = adopt_sessions(data)
+    notes = expire_loans(data)
+    notes += adopt_sessions(data)
     apply_affinity(data)
     notes += apply_freezing(data, {p for p, _ in gpu_procs})
     return notes
