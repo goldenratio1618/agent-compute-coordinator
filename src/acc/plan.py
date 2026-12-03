@@ -81,7 +81,8 @@ def affinity_target(cur: set[int], allowed: set[int], previous: set[int] | None,
     A thread whose affinity is the machine default, or what acc last applied,
     follows the allocation exactly. A thread an agent deliberately pinned to a
     subset of its allocation keeps that pinning; if the allocation shrank under
-    it, it keeps whatever part survives.
+    it, it keeps whatever part survives. Any other pin (made outside acc's
+    allocation, e.g. under older manual rules) is replaced by the allocation.
     """
     if cur == allowed:
         return None
@@ -90,7 +91,9 @@ def affinity_target(cur: set[int], allowed: set[int], previous: set[int] | None,
         return set(allowed)
     if cur <= allowed:
         return None
-    return (cur & allowed) or set(allowed)
+    if previous is not None and cur <= previous:
+        return (cur & allowed) or set(allowed)
+    return set(allowed)
 
 
 def parse_cpulist(text: str) -> list[int]:

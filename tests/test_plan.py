@@ -82,6 +82,11 @@ class Affinity(unittest.TestCase):
     def test_foreign_pin_replaced(self):
         self.assertEqual(affinity_target({5, 15}, {6, 16}, None, self.ALL), {6, 16})
 
+    def test_partly_foreign_pin_gets_whole_allocation(self):
+        allowed = {5, 7, 15, 17}
+        self.assertEqual(affinity_target({5, 9, 15, 19}, allowed, None, self.ALL), allowed)
+        self.assertEqual(affinity_target({5, 9, 15, 19}, allowed, allowed, self.ALL), allowed)
+
     def test_unchanged(self):
         self.assertIsNone(affinity_target({6, 16}, {6, 16}, {6, 16}, self.ALL))
 
