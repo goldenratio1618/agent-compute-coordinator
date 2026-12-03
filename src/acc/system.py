@@ -133,13 +133,20 @@ def process_table() -> dict[int, tuple[int, bytes | None]]:
             continue
         pid = int(entry.name)
         try:
-            if entry.stat().st_uid != UID:
+            # /proc/<pid> of non-dumpable processes (e.g. inside a bwrap sandbox) is
+            # owned by root, so check the real uid instead of the directory owner
+            status = Path(f"/proc/{pid}/status").read_text()
+            uid = int(status.split("\nUid:", 1)[1].split()[0])
+            if uid != UID:
                 continue
             stat = Path(f"/proc/{pid}/stat").read_text()
             ppid = int(stat.rsplit(")", 1)[1].split()[1])
-            env = Path(f"/proc/{pid}/environ").read_bytes()
         except (OSError, ValueError, IndexError):
             continue
+        try:
+            env = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            env = b""  # unreadable: found through its ancestors instead
         sid = None
         i = env.find(SESSION_ENV)
         if i == 0 or (i > 0 and env[i - 1] == 0):
