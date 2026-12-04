@@ -10,9 +10,12 @@ the five-hour window, when the plan has one. The highest window counts.
     claude_usage_wait.py --below 90   # exit 0 once usage < 90% (after a reset)
     claude_usage_wait.py --show       # print the latest sample and exit
 
-Exit 2 means the samples went stale (none newer than --stale-minutes), so the
-watcher can no longer see usage. Run it in the background; it prints nothing
-until it exits.
+The app sometimes stops recording for hours. With --above, a gap is tolerated
+as long as usage rising at --max-rate percent per hour could not yet have
+reached the threshold; exit 2 (STALE) means it could have, so check usage
+another way and restart with --checked PCT, the percentage just read, which
+counts as a sample taken at start-up. Run it in the background; it prints
+nothing until it exits.
 """
 
 import argparse
@@ -50,13 +53,22 @@ def main():
     mode.add_argument("--below", type=float, help="exit once usage < this percent")
     mode.add_argument("--show", action="store_true", help="print the latest sample")
     parser.add_argument("--interval", type=float, default=60, help="seconds between checks")
-    parser.add_argument("--stale-minutes", type=float, default=60)
+    parser.add_argument("--stale-minutes", type=float, default=20,
+                        help="report a gap in samples longer than this (minutes)")
+    parser.add_argument("--max-rate", type=float, default=12,
+                        help="with --above, also tolerate a gap as long as usage rising "
+                             "this many percent per hour could not yet reach the threshold")
+    parser.add_argument("--checked", type=float, metavar="PCT",
+                        help="usage just read elsewhere; counts as a sample taken now")
     parser.add_argument("--file", type=Path, default=DEFAULT_FILE)
     args = parser.parse_args()
 
     started = datetime.now()
+    checked = None if args.checked is None else (started, {"checked": args.checked})
     while True:
         sample = latest_sample(args.file)
+        if checked is not None and (sample is None or sample[0] < checked[0]):
+            sample = checked
         now = datetime.now()
         if sample is None and (now - started).total_seconds() > args.stale_minutes * 60:
             print(f"STALE: no readable usage samples in {args.file}")
@@ -66,9 +78,6 @@ def main():
             if args.show:
                 print(describe(when, usage))
                 return 0
-            if (now - when).total_seconds() > args.stale_minutes * 60:
-                print(f"STALE: no usage sample since {when:%Y-%m-%d %H:%M}")
-                return 2
             peak = max(usage.values(), default=0)
             if args.above is not None and peak >= args.above:
                 print(f"ABOVE {args.above:g}%: {describe(when, usage)}")
@@ -76,6 +85,14 @@ def main():
             if args.below is not None and peak < args.below:
                 print(f"BELOW {args.below:g}%: {describe(when, usage)}")
                 return 0
+            allowed_minutes = args.stale_minutes
+            if args.above is not None:
+                # Tolerate a gap until usage could have reached the threshold.
+                allowed_minutes = max(allowed_minutes, (args.above - peak) / args.max_rate * 60)
+            if (now - when).total_seconds() > allowed_minutes * 60:
+                print(f"STALE: no usage sample since {when:%Y-%m-%d %H:%M} "
+                      f"(last: {describe(when, usage)})")
+                return 2
         elif args.show:
             print(f"no readable samples in {args.file}")
             return 1

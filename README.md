@@ -108,9 +108,13 @@ tools/claude_usage_wait.py --below 90   # exits once usage has reset
 tools/claude_usage_wait.py --show
 ```
 
-It exits with status 2 if the samples stop arriving, because then usage can no
-longer be seen. It does not track per-model weekly limits, which the app does
-not record in that file.
+The app sometimes stops recording for hours. With `--above`, such a gap is
+tolerated until usage, rising at the fastest rate seen so far (`--max-rate`,
+12 percentage points per hour), could have reached the threshold; then the
+watcher exits with status 2 so usage can be checked another way.
+`--checked PCT` gives it a figure just read elsewhere (for example the app's
+usage card), which counts as a sample taken at start-up. It does not track
+per-model weekly limits, which the app does not record in that file.
 
 ## Limits
 
