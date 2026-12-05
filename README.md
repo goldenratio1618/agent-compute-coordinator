@@ -94,6 +94,26 @@ Thread-count variables are read once at start-up, so a job started before an
 allocation change keeps its old pool size. It still runs only on the new
 CPUs; restart it to resize the pool.
 
+## Desktop reserve
+
+While someone is using the desktop, the monitor can keep a few CPUs free of
+agents so the desktop stays responsive:
+
+```bash
+acc policy desktop_cpus 14            # cpulist; empty disables the reserve
+acc policy desktop_idle_minutes 30    # restart acc-monitor.service to apply
+```
+
+The monitor learns about keyboard, mouse and touch input from the Wayland
+compositor's `ext_idle_notifier_v1` protocol (KWin, sway, Hyprland and others;
+no extra permissions needed). On any input the reserved CPUs are removed from
+every agent's allocation at once. After `desktop_idle_minutes` without input
+they are given back. Desktop processes are not pinned there: they keep running
+anywhere, and the reserve only guarantees that agents leave those CPUs idle.
+An agent never loses its last CPU to the reserve. `acc status` shows the
+state, and `acc mine` reports CPUs without the reserve, so agents that size
+pools from it see the change.
+
 ## Claude plan usage
 
 `tools/claude_usage_wait.py` waits for Claude plan usage to cross a

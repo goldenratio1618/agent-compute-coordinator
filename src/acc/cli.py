@@ -7,10 +7,11 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
-from . import enforce
+from . import enforce, idle
 from . import state as st
 from . import system
 from .plan import PlanError, assign, format_cpulist, parse_cpulist, pause_targets, proportional
@@ -372,6 +373,7 @@ def cmd_status(args) -> None:
     free = [c for c in range(ncores()) if c not in allocated]
     if args.json:
         print(json.dumps({"paused": data["paused"], "monitor_active": monitor, "free_cores": free,
+                          "desktop": data["desktop"], "desktop_reserve": sorted(enforce.desktop_reserve(data)),
                           "agents": rows, "policy": data["policy"]}, indent=2))
         return
     pct = lambda x: "-" if x is None else f"{100 * x:.0f}%"
@@ -386,6 +388,12 @@ def cmd_status(args) -> None:
               f"{pct(r['util_1m']):>7}{pct(r['util_10m']):>6}  {r['gpu_used_mib']:>5}/{r['gpu_mib']:<6}"
               f"{r['procs']:>6}  {r['title']}")
     print(f"free cores: {format_cpulist(free)}")
+    desk = data["desktop"]
+    if desk["since"] is not None:
+        reserve = enforce.desktop_reserve(data)
+        print(f"desktop: user {'active' if desk['active'] else 'away'} since "
+              f"{time.strftime('%H:%M', time.localtime(desk['since']))}"
+              + (f"; cpus {format_cpulist(reserve)} kept free of agents" if reserve else ""))
     for x in data["loans"]:
         print(f"loan: core {x['core']} {x['lender']} -> {x['borrower']} until {fmt_time(x['until'])}")
 
@@ -457,9 +465,38 @@ def cmd_enforce(args) -> None:
         finish(data)
 
 
+def set_desktop_active(active: bool) -> None:
+    with st.locked() as data:
+        if data["desktop"]["active"] == active:
+            return
+        data["desktop"] = {"active": active, "since": round(time.time(), 1)}
+        enforce.apply_affinity(data)
+        reserve = data["policy"]["desktop_cpus"]
+    st.log_event("desktop", active=active, reserve=reserve)
+    print(f"desktop user {'active' if active else 'away'}"
+          + (f"; cpus {reserve} {'reserved' if active else 'released'}" if reserve else ""), flush=True)
+
+
+def watch_desktop() -> None:
+    """Thread: track keyboard/mouse activity through the Wayland compositor.
+    Without a compositor (logged out) the user counts as away."""
+    timeout_ms = int(st.load()["policy"]["desktop_idle_minutes"] * 60_000)
+    while True:
+        try:
+            idle.watch(timeout_ms, set_desktop_active)
+        except Exception as e:
+            print(f"desktop watcher: {e!r}; retrying in 30 s", file=sys.stderr, flush=True)
+        try:
+            set_desktop_active(False)
+        except Exception:
+            pass
+        time.sleep(30)
+
+
 def cmd_monitor(args) -> None:
     gpu = enforce.GpuEnforcer()
     print("acc monitor started", flush=True)
+    threading.Thread(target=watch_desktop, daemon=True).start()
     while True:
         try:
             procs = system.gpu_processes()

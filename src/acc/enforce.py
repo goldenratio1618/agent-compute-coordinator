@@ -9,18 +9,28 @@ import time
 
 from . import state as st
 from . import system
-from .plan import affinity_target
+from .plan import affinity_target, parse_cpulist
+
+
+def desktop_reserve(data: dict) -> set[int]:
+    """CPUs kept free of agents right now: policy desktop_cpus while the user is active."""
+    if not data["desktop"]["active"]:
+        return set()
+    return set(parse_cpulist(data["policy"]["desktop_cpus"])) & system.all_cpus()
 
 
 def effective_cpus(data: dict, agent: str) -> set[int]:
-    """CPUs an agent may run on. An agent holding no cores runs at idle
-    priority on unallocated cores (or anywhere if every core is allocated)."""
+    """CPUs an agent may run on, minus the desktop reserve. An agent holding no
+    cores runs at idle priority on unallocated cores (or anywhere if every core
+    is allocated). An agent never loses its last CPU to the reserve."""
     cores = data["agents"][agent]["cores"]
     if cores:
-        return system.cpus_of(cores)
-    allocated = {c for a in data["agents"].values() for c in a["cores"]}
-    spare = [c for c in range(len(system.core_map())) if c not in allocated]
-    return system.cpus_of(spare) if spare else system.all_cpus()
+        cpus = system.cpus_of(cores)
+    else:
+        allocated = {c for a in data["agents"].values() for c in a["cores"]}
+        spare = [c for c in range(len(system.core_map())) if c not in allocated]
+        cpus = system.cpus_of(spare) if spare else system.all_cpus()
+    return (cpus - desktop_reserve(data)) or cpus
 
 
 def adopt_sessions(data: dict) -> list[str]:

@@ -21,6 +21,8 @@ DEFAULT_POLICY = {
     "gpu_grace_seconds": 20,    # SIGTERM -> SIGKILL delay when GPU access is revoked
     "monitor_interval": 5,      # seconds between monitor passes
     "gpu_pool_mib": 5120,       # VRAM split by weight on `rebalance --gpu` (rest is left for the desktop)
+    "desktop_cpus": "",         # CPUs (cpulist) kept free of agents while the user is at the desktop
+    "desktop_idle_minutes": 30.0,  # no input for this long = user away (monitor restart applies changes)
 }
 
 
@@ -32,7 +34,8 @@ def state_dir() -> Path:
 
 
 def empty() -> dict:
-    return {"version": 1, "policy": dict(DEFAULT_POLICY), "agents": {}, "paused": None, "loans": []}
+    return {"version": 1, "policy": dict(DEFAULT_POLICY), "agents": {}, "paused": None, "loans": [],
+            "desktop": {"active": False, "since": None}}
 
 
 def load() -> dict:
@@ -42,6 +45,7 @@ def load() -> dict:
     data = json.loads(path.read_text())
     data["policy"] = {**DEFAULT_POLICY, **data.get("policy", {})}
     data.setdefault("loans", [])
+    data.setdefault("desktop", {"active": False, "since": None})
     return data
 
 
