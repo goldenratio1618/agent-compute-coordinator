@@ -46,11 +46,13 @@ class Loans(unittest.TestCase):
 
     def test_expiry_during_pause_goes_to_snapshot(self):
         data = make(paused=True)
+        data["agents"]["b"]["cores"] = [5]                 # paused on the lent core
         enforce.expire_loans(data)
         snap = data["paused"]["snapshot"]
         self.assertEqual(snap["a"]["cores"], [0, 1, 5])
         self.assertEqual(snap["b"]["cores"], [3, 4])
         self.assertEqual(data["agents"]["a"]["cores"], [0, 1])  # no growth while paused
+        self.assertEqual(data["agents"]["b"]["cores"], [5])  # paused layout kept
 
 
 if __name__ == "__main__":

@@ -85,7 +85,8 @@ def game_target(data: dict) -> set[int] | None:
     """While paused: the CPUs no agent may use, where games are pinned."""
     if not data["paused"]:
         return None
-    held = set().union(*(effective_cpus(data, n) for n in data["agents"]))
+    held = set().union(*(effective_cpus(data, n) for n, a in data["agents"].items()
+                         if a["cores"]))   # idle-priority agents yield to games
     return (system.all_cpus() - held) or None
 
 
@@ -189,11 +190,12 @@ class GpuEnforcer:
 
 
 def end_loan(data: dict, loan: dict, reason: str) -> str:
-    """Give a lent core back to its lender. During a pause the core returns in
-    the pre-pause snapshot, so `resume` restores it to the lender."""
+    """Give a lent core back to its lender. During a pause only the pre-pause
+    snapshot changes, so the paused allocation stays as it is and `resume`
+    restores the core to the lender."""
     core, lender, borrower = loan["core"], loan["lender"], loan["borrower"]
     agents = data["agents"]
-    if borrower in agents and core in agents[borrower]["cores"]:
+    if not data["paused"] and borrower in agents and core in agents[borrower]["cores"]:
         agents[borrower]["cores"].remove(core)
     if data["paused"]:
         snap = data["paused"]["snapshot"]

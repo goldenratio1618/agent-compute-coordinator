@@ -46,6 +46,12 @@ class GameTarget(unittest.TestCase):
         held = system.cpus_of([0, 1, 2])
         self.assertEqual(enforce.game_target(data), system.all_cpus() - held)
 
+    def test_idle_agents_do_not_hold_cpus(self):
+        data = make(False, "")
+        data["agents"]["b"]["cores"] = []
+        data["paused"] = {"since": 0, "keep": 2, "snapshot": {}}
+        self.assertEqual(enforce.game_target(data), system.all_cpus() - system.cpus_of([0, 1]))
+
     def test_includes_desktop_reserve(self):
         spare = min(system.cpus_of([1]))
         data = make(True, str(spare))
