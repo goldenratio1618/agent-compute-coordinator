@@ -38,6 +38,21 @@ class DesktopReserve(unittest.TestCase):
         self.assertEqual(enforce.effective_cpus(make(True, ""), "a"), self.a_cpus)
 
 
+class GameTarget(unittest.TestCase):
+    def test_only_while_paused(self):
+        data = make(False, "")
+        self.assertIsNone(enforce.game_target(data))
+        data["paused"] = {"since": 0, "keep": 3, "snapshot": {}}
+        held = system.cpus_of([0, 1, 2])
+        self.assertEqual(enforce.game_target(data), system.all_cpus() - held)
+
+    def test_includes_desktop_reserve(self):
+        spare = min(system.cpus_of([1]))
+        data = make(True, str(spare))
+        data["paused"] = {"since": 0, "keep": 3, "snapshot": {}}
+        self.assertIn(spare, enforce.game_target(data))
+
+
 class WireFormat(unittest.TestCase):
     def test_string_round_trip(self):
         raw = idle._string("wl_seat")

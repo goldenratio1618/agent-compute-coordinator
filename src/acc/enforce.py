@@ -9,7 +9,7 @@ import time
 
 from . import state as st
 from . import system
-from .plan import affinity_target, parse_cpulist
+from .plan import affinity_target, format_cpulist, parse_cpulist
 
 
 def desktop_reserve(data: dict) -> set[int]:
@@ -79,6 +79,46 @@ def apply_affinity(data: dict) -> int:
         a["applied_cpus"] = sorted(allowed)
         system.set_idle(agent, not a["cores"])
     return changed
+
+
+def game_target(data: dict) -> set[int] | None:
+    """While paused: the CPUs no agent may use, where games are pinned."""
+    if not data["paused"]:
+        return None
+    held = set().union(*(effective_cpus(data, n) for n in data["agents"]))
+    return (system.all_cpus() - held) or None
+
+
+def apply_game_pinning(data: dict) -> list[str]:
+    """Pin game threads to the agent-free CPUs while paused. On resume, threads
+    still on the CPUs acc gave them get every CPU back."""
+    target = game_target(data)
+    previous = set(data.get("game_cpus") or [])
+    if target is None and not previous:
+        return []
+    names = {n.strip() for n in data["policy"]["game_names"].split(",") if n.strip()}
+    everything = system.all_cpus()
+    changed = 0
+    for pid in system.game_pids(names):
+        if system.agent_of_pid(pid) is not None:
+            continue
+        for tid in system.tasks(pid):
+            try:
+                cur = os.sched_getaffinity(tid)
+                want = target if target is not None else (everything if cur == previous else cur)
+                if cur != want:
+                    os.sched_setaffinity(tid, want)
+                    changed += 1
+            except OSError:
+                pass  # thread exited
+    data["game_cpus"] = sorted(target) if target is not None else None
+    # Some launcher helpers get their affinity reset by other software every few
+    # seconds; re-pinning them is harmless, so report only real changes.
+    if not changed or (target == previous and changed < 10):
+        return []
+    where = f"cpus {format_cpulist(target)}" if target is not None else "all cpus"
+    st.log_event("games", cpus=data["game_cpus"], threads=changed)
+    return [f"games: {changed} threads moved to {where}"]
 
 
 def apply_freezing(data: dict, gpu_pids: set[int]) -> list[str]:
@@ -181,5 +221,6 @@ def reconcile(data: dict, gpu_procs: list[tuple[int, int]] | None = None) -> lis
     notes = expire_loans(data)
     notes += adopt_sessions(data)
     apply_affinity(data)
+    notes += apply_game_pinning(data)
     notes += apply_freezing(data, {p for p, _ in gpu_procs})
     return notes

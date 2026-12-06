@@ -23,6 +23,7 @@ DEFAULT_POLICY = {
     "gpu_pool_mib": 5120,       # VRAM split by weight on `rebalance --gpu` (rest is left for the desktop)
     "desktop_cpus": "",         # CPUs (cpulist) kept free of agents while the user is at the desktop
     "desktop_idle_minutes": 30.0,  # no input for this long = user away (monitor restart applies changes)
+    "game_names": "Wow.exe,SlayTheSpire2",  # games pinned to agent-free CPUs while paused (plus Lutris/Steam game trees)
 }
 
 

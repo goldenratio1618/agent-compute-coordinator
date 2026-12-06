@@ -155,6 +155,49 @@ def process_table() -> dict[int, tuple[int, bytes | None]]:
     return table
 
 
+GAME_LAUNCHERS = ("lutris-wrapper", "reaper")  # Lutris games; Steam games (reaper SteamLaunch ...)
+
+
+def game_pids(names: set[str]) -> set[int]:
+    """Own processes that are games: any process whose name is in `names`, and
+    every descendant of a Lutris or Steam game launcher."""
+    procs: dict[int, tuple[int, str]] = {}
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            status = Path(f"/proc/{entry.name}/status").read_text()  # real uid; see process_table
+            if int(status.split("\nUid:", 1)[1].split()[0]) != UID:
+                continue
+            stat = Path(f"/proc/{entry.name}/stat").read_text()
+            comm, rest = stat.split("(", 1)[1].rsplit(")", 1)
+            procs[int(entry.name)] = (int(rest.split()[1]), comm)
+        except (OSError, ValueError, IndexError):
+            continue
+    found: set[int] = set()
+    children: dict[int, list[int]] = {}
+    for pid, (ppid, comm) in procs.items():
+        children.setdefault(ppid, []).append(pid)
+        if comm in names:
+            found.add(pid)
+    for pid, (_, comm) in procs.items():
+        if comm.startswith("lutris-wrapper") or (comm == "reaper" and _is_steam_launch(pid)):
+            stack = list(children.get(pid, []))
+            while stack:
+                p = stack.pop()
+                if p not in found:
+                    found.add(p)
+                    stack.extend(children.get(p, []))
+    return found
+
+
+def _is_steam_launch(pid: int) -> bool:
+    try:
+        return b"SteamLaunch" in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+
+
 def session_trees(sessions: dict[str, str]) -> dict[str, set[int]]:
     """agent -> pids belonging to its Claude session (by host-session env var,
     plus all descendants in case a sandbox scrubbed the environment)."""

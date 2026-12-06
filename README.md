@@ -114,6 +114,20 @@ An agent never loses its last CPU to the reserve. `acc status` shows the
 state, and `acc mine` reports CPUs without the reserve, so agents that size
 pools from it see the change.
 
+## Games while paused
+
+While agents are paused, the monitor pins games to the CPUs no agent holds,
+so a game never shares a core with a saturated agent. A game is any process
+named in `game_names`, plus every descendant of a Lutris launcher
+(`lutris-wrapper`) or of a Steam game launcher (`reaper SteamLaunch ...`):
+
+```bash
+acc policy game_names "Wow.exe,SlayTheSpire2"
+```
+
+On `acc resume`, game threads still on those CPUs get every CPU back. Outside
+a pause, games are left alone.
+
 ## Claude plan usage
 
 `tools/claude_usage_wait.py` waits for Claude plan usage to cross a
