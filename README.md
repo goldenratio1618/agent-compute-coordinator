@@ -6,8 +6,8 @@ process trees), with priorities, live reallocation and an instant `pause`.
 
 It exists because a batch scheduler such as Slurm is a poor fit for agents:
 agents run interactive commands rather than submitted jobs, running jobs
-cannot be resized, and "pause" means *free some cores for the human now*,
-not *suspend whole jobs*. `acc` does the mechanical part (pinning, freezing,
+cannot be resized, and "pause" means *give the machine back to the human
+now*, from every agent at once. `acc` does the mechanical part (pinning, freezing,
 revoking the GPU, measuring use); deciding who gets what and talking to the
 agents is left to a coordinator (a human or a coordinating agent).
 
@@ -30,10 +30,13 @@ agents is left to a coordinator (a human or a coordinating agent).
   budget is 0 receive SIGTERM, then SIGKILL after a grace period. Exceeding a
   non-zero budget is logged, not punished (consumer GPUs cannot enforce
   VRAM limits).
-- **Pause** shrinks agents to `pause_keep_cores` cores in total (split by
-  weight, never growing anyone), revokes all GPU budgets, and freezes jobs
-  started with `acc run --on-pause freeze`. **Resume** restores the exact
-  pre-pause allocation.
+- **Pause** revokes all GPU budgets (GPU processes get SIGTERM, then SIGKILL
+  after the grace period), then freezes every agent's whole slice: sessions
+  and jobs alike stop using CPU. Allocations are left as they are. **Resume**
+  thaws the slices and restores the GPU budgets.
+- Jobs started with `acc run --on-pause freeze` are also frozen whenever their
+  agent holds no cores (for example after lending them all); other jobs keep
+  running at idle priority.
 - A **monitor** (`acc-monitor.service`, a systemd user service) re-applies
   everything every few seconds and records CPU and GPU use per agent.
 
@@ -65,10 +68,10 @@ acc set training --cores 7-9
 acc lend research game 2 02:35   # core 2 goes to game, back to research at 02:35 (or +45m)
 acc return 2             # end a loan early
 acc gpu training 4096     # VRAM budget in MiB; 0 revokes GPU access
-acc pause                # free cores for the human; stop all agent GPU work
+acc pause                # the human takes the machine: stop agent GPU work, freeze all agents
 acc resume
 acc log -n 50            # allocation, pause, adoption and GPU events
-acc policy pause_keep_cores 5
+acc policy gpu_grace_seconds 40
 acc agent set game --weight 30
 acc agent remove game
 ```
@@ -82,7 +85,7 @@ affected agents before shrinking them and tell them their new allocation.
 ```bash
 acc mine                 # my cores, CPU ids, thread count, GPU budget, pause state
 acc mine --threads       # just the number, for sizing worker pools
-acc run --on-pause freeze -- python bench.py   # a job that should stop, not slow down, on pause
+acc run --on-pause freeze -- python bench.py   # a job that should stop, not crawl, when I hold no cores
 ```
 
 `acc run` puts the command in its own scope in the agent's slice, pins it,
@@ -114,19 +117,26 @@ An agent never loses its last CPU to the reserve. `acc status` shows the
 state, and `acc mine` reports CPUs without the reserve, so agents that size
 pools from it see the change.
 
-## Games while paused
+## Power modes
 
-While agents are paused, the monitor pins games to the CPUs no agent holds,
-so a game never shares a core with a saturated agent. A game is any process
-named in `game_names`, plus every descendant of a Lutris launcher
-(`lutris-wrapper`) or of a Steam game launcher (`reaper SteamLaunch ...`):
+On machines whose power draw has to be limited, the monitor can switch a
+power profile as the situation changes. It picks one of four modes:
+
+| Mode | When |
+|---|---|
+| `gaming` | paused (the human has the machine) |
+| `agent-gpu` | an agent has a process on the GPU |
+| `default` | the desktop user is active (see the desktop reserve) |
+| `away` | otherwise |
+
+and runs `power_mode_cmd` with the mode name appended whenever the mode
+changes (retrying each pass until the command succeeds):
 
 ```bash
-acc policy game_names "Wow.exe,SlayTheSpire2"
+acc policy power_mode_cmd "/usr/local/bin/set-power-profile"   # empty disables
 ```
 
-On `acc resume`, game threads still on those CPUs get every CPU back. Outside
-a pause, games are left alone.
+`acc status` shows the current mode; `acc log` records each switch.
 
 ## Claude plan usage
 
@@ -155,7 +165,8 @@ per-model weekly limits, which the app does not record in that file.
 - Only processes in agent slices are pinned. Other software (desktop, browser,
   games) can still run on any core; `acc top` shows how much.
 - Freezing stops a job but not the wall clock: any timing that spans a pause is
-  invalid either way.
+  invalid either way. A frozen Claude session cannot answer messages until it
+  is thawed; they are delivered afterwards.
 - If your systemd delegates the `cpuset` controller to user managers, kernel
   cpusets (`AllowedCPUs=`) would be a stricter alternative to affinity; most
   distributions do not delegate it by default, and `acc` does not use it.

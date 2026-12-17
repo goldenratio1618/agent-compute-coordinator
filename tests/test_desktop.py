@@ -1,4 +1,6 @@
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -38,25 +40,50 @@ class DesktopReserve(unittest.TestCase):
         self.assertEqual(enforce.effective_cpus(make(True, ""), "a"), self.a_cpus)
 
 
-class GameTarget(unittest.TestCase):
-    def test_only_while_paused(self):
-        data = make(False, "")
-        self.assertIsNone(enforce.game_target(data))
-        data["paused"] = {"since": 0, "keep": 3, "snapshot": {}}
-        held = system.cpus_of([0, 1, 2])
-        self.assertEqual(enforce.game_target(data), system.all_cpus() - held)
+class PowerMode(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["ACC_STATE_DIR"] = self.tmp.name
 
-    def test_idle_agents_do_not_hold_cpus(self):
-        data = make(False, "")
-        data["agents"]["b"]["cores"] = []
-        data["paused"] = {"since": 0, "keep": 2, "snapshot": {}}
-        self.assertEqual(enforce.game_target(data), system.all_cpus() - system.cpus_of([0, 1]))
+    def tearDown(self):
+        self.tmp.cleanup()
 
-    def test_includes_desktop_reserve(self):
-        spare = min(system.cpus_of([1]))
-        data = make(True, str(spare))
-        data["paused"] = {"since": 0, "keep": 3, "snapshot": {}}
-        self.assertIn(spare, enforce.game_target(data))
+    def test_modes(self):
+        data = make(True, "")
+        self.assertEqual(enforce.power_mode(data, []), "default")
+        data["desktop"]["active"] = False
+        self.assertEqual(enforce.power_mode(data, []), "away")
+        data["paused"] = {"since": 0, "gpu_mib": {}}
+        self.assertEqual(enforce.power_mode(data, []), "gaming")
+
+    def test_agent_gpu_only_for_agent_processes(self):
+        data = make(True, "")
+        self.assertEqual(enforce.power_mode(data, [(os.getpid(), 100)]), "default")  # not in an agent slice
+        orig = system.agent_of_pid
+        system.agent_of_pid = lambda pid: "a"
+        try:
+            self.assertEqual(enforce.power_mode(data, [(1234, 100)]), "agent-gpu")
+            data["paused"] = {"since": 0, "gpu_mib": {}}
+            self.assertEqual(enforce.power_mode(data, [(1234, 100)]), "gaming")
+        finally:
+            system.agent_of_pid = orig
+
+    def test_command_runs_only_on_change(self):
+        data = make(True, "")
+        calls = []
+        orig = system.run_power_cmd
+        system.run_power_cmd = lambda cmd, mode: calls.append(mode)
+        try:
+            self.assertEqual(enforce.apply_power_mode(data, []), [])  # no command configured
+            data["policy"]["power_mode_cmd"] = "set-mode"
+            enforce.apply_power_mode(data, [])
+            enforce.apply_power_mode(data, [])
+            data["desktop"]["active"] = False
+            enforce.apply_power_mode(data, [])
+        finally:
+            system.run_power_cmd = orig
+        self.assertEqual(calls, ["default", "away"])
+        self.assertEqual(data["power_mode"], "away")
 
 
 class WireFormat(unittest.TestCase):

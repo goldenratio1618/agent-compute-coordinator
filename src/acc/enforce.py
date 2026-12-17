@@ -81,65 +81,59 @@ def apply_affinity(data: dict) -> int:
     return changed
 
 
-def game_target(data: dict) -> set[int] | None:
-    """While paused: the CPUs no agent may use, where games are pinned."""
-    if not data["paused"]:
-        return None
-    held = set().union(*(effective_cpus(data, n) for n, a in data["agents"].items()
-                         if a["cores"]))   # idle-priority agents yield to games
-    return (system.all_cpus() - held) or None
-
-
-def apply_game_pinning(data: dict) -> list[str]:
-    """Pin game threads to the agent-free CPUs while paused. On resume, threads
-    still on the CPUs acc gave them get every CPU back."""
-    target = game_target(data)
-    previous = set(data.get("game_cpus") or [])
-    if target is None and not previous:
-        return []
-    names = {n.strip() for n in data["policy"]["game_names"].split(",") if n.strip()}
-    everything = system.all_cpus()
-    changed = 0
-    for pid in system.game_pids(names):
-        if system.agent_of_pid(pid) is not None:
-            continue
-        for tid in system.tasks(pid):
-            try:
-                cur = os.sched_getaffinity(tid)
-                want = target if target is not None else (everything if cur == previous else cur)
-                if cur != want:
-                    os.sched_setaffinity(tid, want)
-                    changed += 1
-            except OSError:
-                pass  # thread exited
-    data["game_cpus"] = sorted(target) if target is not None else None
-    # Some launcher helpers get their affinity reset by other software every few
-    # seconds; re-pinning them is harmless, so report only real changes.
-    if not changed or (target == previous and changed < 10):
-        return []
-    where = f"cpus {format_cpulist(target)}" if target is not None else "all cpus"
-    st.log_event("games", cpus=data["game_cpus"], threads=changed)
-    return [f"games: {changed} threads moved to {where}"]
-
-
 def apply_freezing(data: dict, gpu_pids: set[int]) -> list[str]:
-    """Freeze `--on-pause freeze` jobs whose agent lost cores to a pause or holds
-    none; thaw everything else. A job still holding a revoked GPU process is
-    left running so it can receive SIGTERM and checkpoint."""
+    """While paused, freeze every agent's whole slice (sessions and jobs) once
+    its GPU processes are gone, so revoked GPU work can still take SIGTERM and
+    checkpoint. Otherwise thaw the slices, and freeze `--on-pause freeze` jobs
+    of agents holding no cores."""
     notes = []
-    snapshot = (data["paused"] or {}).get("snapshot", {})
+
+    def set_frozen(agent: str, unit: str, path, want: bool) -> None:
+        if want != system.is_frozen(path):
+            err = system.freeze(unit, want)
+            verb = "freeze" if want else "thaw"
+            st.log_event(verb, agent=agent, unit=unit, error=err)
+            notes.append(f"{agent}: {verb} {unit}" + (f" failed: {err}" if err else ""))
+
     for agent, a in data["agents"].items():
-        shrunk = agent in snapshot and len(a["cores"]) < len(snapshot[agent]["cores"])
-        for unit, policy, path in system.job_scopes(agent):
-            want = policy == "freeze" and (not a["cores"] or shrunk)
-            if want and a["gpu_mib"] == 0 and system.cgroup_pids(path) & gpu_pids:
-                want = False
-            if want != system.is_frozen(path):
-                err = system.freeze(unit, want)
-                verb = "freeze" if want else "thaw"
-                st.log_event(verb, agent=agent, unit=unit, error=err)
-                notes.append(f"{agent}: {verb} {unit}" + (f" failed: {err}" if err else ""))
+        path = system.slice_cgroup(agent)
+        if not path.exists():
+            continue
+        if data["paused"]:
+            if not system.cgroup_pids(path) & gpu_pids:
+                set_frozen(agent, system.slice_name(agent), path, True)
+            continue
+        set_frozen(agent, system.slice_name(agent), path, False)
+        for unit, policy, job in system.job_scopes(agent):
+            set_frozen(agent, unit, job, policy == "freeze" and not a["cores"])
     return notes
+
+
+POWER_MODES = ("default", "away", "agent-gpu", "gaming")
+
+
+def power_mode(data: dict, gpu_procs: list[tuple[int, int]]) -> str:
+    """gaming while paused, agent-gpu while an agent runs GPU processes,
+    otherwise default or away depending on desktop activity."""
+    if data["paused"]:
+        return "gaming"
+    if gpu_usage(data, gpu_procs):
+        return "agent-gpu"
+    return "default" if data["desktop"]["active"] else "away"
+
+
+def apply_power_mode(data: dict, gpu_procs: list[tuple[int, int]]) -> list[str]:
+    """Run policy power_mode_cmd with the mode when it changes; retried each pass until it succeeds."""
+    cmd = data["policy"]["power_mode_cmd"]
+    mode = power_mode(data, gpu_procs)
+    if not cmd or data.get("power_mode") == mode:
+        return []
+    err = system.run_power_cmd(cmd, mode)
+    st.log_event("power_mode", mode=mode, previous=data.get("power_mode"), error=err)
+    if err:
+        return [f"power mode {mode} failed: {err}"]
+    previous, data["power_mode"] = data.get("power_mode"), mode
+    return [f"power mode {previous} -> {mode}"]
 
 
 def gpu_usage(data: dict, procs: list[tuple[int, int]]) -> dict[str, list[tuple[int, int]]]:
@@ -190,20 +184,12 @@ class GpuEnforcer:
 
 
 def end_loan(data: dict, loan: dict, reason: str) -> str:
-    """Give a lent core back to its lender. During a pause only the pre-pause
-    snapshot changes, so the paused allocation stays as it is and `resume`
-    restores the core to the lender."""
+    """Give a lent core back to its lender."""
     core, lender, borrower = loan["core"], loan["lender"], loan["borrower"]
     agents = data["agents"]
-    if not data["paused"] and borrower in agents and core in agents[borrower]["cores"]:
+    if borrower in agents and core in agents[borrower]["cores"]:
         agents[borrower]["cores"].remove(core)
-    if data["paused"]:
-        snap = data["paused"]["snapshot"]
-        if borrower in snap and core in snap[borrower]["cores"]:
-            snap[borrower]["cores"].remove(core)
-        if lender in snap and core not in snap[lender]["cores"]:
-            snap[lender]["cores"] = sorted(snap[lender]["cores"] + [core])
-    elif lender in agents and not any(core in a["cores"] for a in agents.values()):
+    if lender in agents and not any(core in a["cores"] for a in agents.values()):
         agents[lender]["cores"] = sorted(agents[lender]["cores"] + [core])
     data["loans"].remove(loan)
     st.log_event("loan_end", core=core, lender=lender, borrower=borrower, reason=reason)
@@ -223,6 +209,6 @@ def reconcile(data: dict, gpu_procs: list[tuple[int, int]] | None = None) -> lis
     notes = expire_loans(data)
     notes += adopt_sessions(data)
     apply_affinity(data)
-    notes += apply_game_pinning(data)
     notes += apply_freezing(data, {p for p, _ in gpu_procs})
+    notes += apply_power_mode(data, gpu_procs)
     return notes

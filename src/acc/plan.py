@@ -67,14 +67,6 @@ def assign(current: dict[str, list[int]], targets: dict[str, int], ncores: int) 
     return result
 
 
-def pause_targets(current: dict[str, list[int]], weights: dict[str, float], keep: int) -> dict[str, int]:
-    """Core counts while paused: `keep` cores in total, split by weight among
-    agents that currently hold cores, never more than an agent already has."""
-    holders = {n: weights.get(n, 0) or 1 for n, cores in current.items() if cores}
-    counts = proportional(min(keep, sum(len(c) for c in current.values())), holders)
-    return {n: min(counts.get(n, 0), len(current.get(n, []))) for n in current}
-
-
 def affinity_target(cur: set[int], allowed: set[int], previous: set[int] | None, all_cpus: set[int]) -> set[int] | None:
     """Decide the affinity for one thread; None means leave it alone.
 

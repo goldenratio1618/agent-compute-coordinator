@@ -14,7 +14,7 @@ from pathlib import Path
 from . import enforce, idle
 from . import state as st
 from . import system
-from .plan import PlanError, assign, format_cpulist, parse_cpulist, pause_targets, proportional
+from .plan import PlanError, assign, format_cpulist, parse_cpulist, proportional
 
 REPO = Path(__file__).resolve().parents[2]
 THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
@@ -114,8 +114,6 @@ def cmd_agent(args) -> None:
 def cmd_set(args) -> None:
     with st.locked() as data:
         need_agent(data, args.name)
-        if data["paused"] and not args.force:
-            raise Fail("paused: `acc resume` first (or --force to change the paused allocation)")
         if args.cores is not None:
             want = parse_cpulist(args.cores)
             if any(c >= ncores() for c in want):
@@ -146,8 +144,8 @@ def cmd_rebalance(args) -> None:
             print(f"{n}: {t} cores (now {len(data['agents'][n]['cores'])})")
         return
     with st.locked() as data:
-        if data["paused"]:
-            raise Fail("paused: `acc resume` first")
+        if data["paused"] and args.gpu:
+            raise Fail("paused: GPU budgets are revoked until `acc resume`")
         weights = {n: data["agents"][n]["weight"] for n in by_priority(data)}
         report_changes(reallocate(data, proportional(ncores(), weights)), "rebalance")
         if args.gpu:
@@ -162,8 +160,11 @@ def cmd_rebalance(args) -> None:
 def cmd_gpu(args) -> None:
     with st.locked() as data:
         a = need_agent(data, args.name)
-        if data["paused"] and not args.force:
-            raise Fail("paused: GPU access is revoked until `acc resume`")
+        if data["paused"]:  # takes effect on resume
+            data["paused"]["gpu_mib"][args.name] = args.mib
+            st.log_event("gpu_budget", agent=args.name, mib=args.mib, reason=args.reason or "set", paused=True)
+            print(f"{args.name}: GPU budget {args.mib} MiB from `acc resume` (GPU revoked while paused)")
+            return
         a["gpu_mib"] = args.mib
         st.log_event("gpu_budget", agent=args.name, mib=args.mib, reason=args.reason or "set")
         total = sum(x["gpu_mib"] for x in data["agents"].values())
@@ -198,8 +199,6 @@ def cmd_lend(args) -> None:
     with st.locked() as data:
         lender = need_agent(data, args.lender)
         need_agent(data, args.borrower)
-        if data["paused"]:
-            raise Fail("paused: `acc resume` first")
         if args.core not in lender["cores"]:
             raise Fail(f"{args.lender} does not hold core {args.core}")
         until = parse_until(args.until)
@@ -225,29 +224,18 @@ def cmd_return(args) -> None:
 # ---------------------------------------------------------------- pause
 
 def cmd_pause(args) -> None:
+    """The user takes the whole machine: revoke agent GPU access (SIGTERM, then
+    SIGKILL after the grace period), then freeze every agent slice."""
     with st.locked() as data:
         if data["paused"]:
             print("already paused")
             return
-        keep = data["policy"]["pause_keep_cores"] if args.keep is None else args.keep
-        current = {n: a["cores"] for n, a in data["agents"].items()}
-        before = {c for cores in current.values() for c in cores}
-        data["paused"] = {"since": time.time(), "keep": keep,
-                          "snapshot": {n: {"cores": a["cores"], "gpu_mib": a["gpu_mib"]}
-                                       for n, a in data["agents"].items()}}
-        targets = pause_targets(current, {n: a["weight"] for n, a in data["agents"].items()}, keep)
-        changed = reallocate(data, targets)
+        data["paused"] = {"since": time.time(),
+                          "gpu_mib": {n: a["gpu_mib"] for n, a in data["agents"].items()}}
         for a in data["agents"].values():
             a["gpu_mib"] = 0
-        procs = system.gpu_processes()
-        notes = enforce.reconcile(data, procs)
-        after = {c for a in data["agents"].values() for c in a["cores"]}
-    freed = sorted(before - after)
-    st.log_event("pause", keep=keep, freed=freed)
-    report_changes(changed, "pause")
-    print(f"PAUSED: freed cores {format_cpulist(freed)} (cpus {format_cpulist(system.cpus_of(freed))})")
-    for note in notes:
-        print(note)
+        finish(data)
+    st.log_event("pause")
     grace = data["policy"]["gpu_grace_seconds"] if args.grace is None else args.grace
     gpu = enforce.GpuEnforcer()
     deadline = time.time() + grace + 5
@@ -259,7 +247,11 @@ def cmd_pause(args) -> None:
             break
         time.sleep(0.5)
     left = enforce.gpu_usage(data, system.gpu_processes())
+    with st.locked() as data:
+        finish(data)
     print("GPU: no agent processes left" if not left else f"GPU: still running: {left}")
+    frozen = [n for n in data["agents"] if system.is_frozen(system.slice_cgroup(n))]
+    print(f"PAUSED: agents frozen: {', '.join(frozen) or 'none'}")
 
 
 def cmd_resume(args) -> None:
@@ -267,19 +259,9 @@ def cmd_resume(args) -> None:
         if not data["paused"]:
             print("not paused")
             return
-        snap = data["paused"]["snapshot"]
-        changed = {}
-        restored = {c for n in snap if n in data["agents"] for c in snap[n]["cores"]}
         for n, a in data["agents"].items():
-            if n in snap:
-                new, a["gpu_mib"] = snap[n]["cores"], snap[n]["gpu_mib"]
-            else:  # added during the pause
-                new = [c for c in a["cores"] if c not in restored]
-            if new != a["cores"]:
-                changed[n] = (a["cores"], new)
-                a["cores"] = new
+            a["gpu_mib"] = data["paused"]["gpu_mib"].get(n, a["gpu_mib"])
         data["paused"] = None
-        report_changes(changed, "resume")
         finish(data)
     st.log_event("resume")
     print("RESUMED")
@@ -373,7 +355,8 @@ def cmd_status(args) -> None:
     free = [c for c in range(ncores()) if c not in allocated]
     if args.json:
         print(json.dumps({"paused": data["paused"], "monitor_active": monitor, "free_cores": free,
-                          "desktop": data["desktop"], "desktop_reserve": sorted(enforce.desktop_reserve(data)),
+                          "desktop": data["desktop"], "power_mode": data.get("power_mode"),
+                          "desktop_reserve": sorted(enforce.desktop_reserve(data)),
                           "agents": rows, "policy": data["policy"]}, indent=2))
         return
     pct = lambda x: "-" if x is None else f"{100 * x:.0f}%"
@@ -388,6 +371,8 @@ def cmd_status(args) -> None:
               f"{pct(r['util_1m']):>7}{pct(r['util_10m']):>6}  {r['gpu_used_mib']:>5}/{r['gpu_mib']:<6}"
               f"{r['procs']:>6}  {r['title']}")
     print(f"free cores: {format_cpulist(free)}")
+    if data["policy"]["power_mode_cmd"]:
+        print(f"power mode: {data.get('power_mode') or 'not set yet'}")
     desk = data["desktop"]
     if desk["since"] is not None:
         reserve = enforce.desktop_reserve(data)
@@ -571,7 +556,6 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("count", type=int, nargs="?")
     s.add_argument("--cores", help="explicit core indices, e.g. 0-5")
     s.add_argument("--reason")
-    s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_set)
 
     s = sub.add_parser("rebalance", help="split all cores by weight")
@@ -594,20 +578,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("name")
     s.add_argument("mib", type=int)
     s.add_argument("--reason")
-    s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_gpu)
 
-    s = sub.add_parser("pause", help="free cores for the user and stop all agent GPU work")
-    s.add_argument("--keep", type=int, help="cores agents keep (default: policy pause_keep_cores)")
+    s = sub.add_parser("pause", help="give the user the whole machine: stop agent GPU work, freeze all agents")
     s.add_argument("--grace", type=float, help="seconds between SIGTERM and SIGKILL for GPU processes")
     s.set_defaults(fn=cmd_pause)
 
-    s = sub.add_parser("resume", help="restore the allocation from before the pause")
+    s = sub.add_parser("resume", help="thaw the agents and restore their GPU budgets")
     s.set_defaults(fn=cmd_resume)
 
     s = sub.add_parser("run", help="run a command as a job of an agent")
     s.add_argument("--agent")
-    s.add_argument("--on-pause", choices=["squeeze", "freeze"], default="squeeze")
+    s.add_argument("--on-pause", choices=["squeeze", "freeze"], default="squeeze",
+                   help="while the agent holds no cores: squeeze = run at idle priority, freeze = stop")
     s.add_argument("command", nargs=argparse.REMAINDER)
     s.set_defaults(fn=cmd_run)
 

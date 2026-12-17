@@ -5,7 +5,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from acc.plan import (PlanError, affinity_target, assign, format_cpulist, parse_cpulist,  # noqa: E402
-                      pause_targets, proportional)
+                      proportional)
 
 
 class Proportional(unittest.TestCase):
@@ -43,25 +43,6 @@ class Assign(unittest.TestCase):
         self.assertFalse(set(got["a"]) & set(got["b"]))
         with self.assertRaises(PlanError):
             assign({}, {"a": 6, "b": 5}, 10)
-
-
-class Pause(unittest.TestCase):
-    def test_keeps_shape(self):
-        cur = {"a": [0, 1, 2, 3, 4, 5], "b": [6, 7], "c": [8, 9]}
-        t = pause_targets(cur, {"a": 60, "b": 20, "c": 20}, 5)
-        self.assertEqual(t, {"a": 3, "b": 1, "c": 1})
-        kept = assign(cur, t, 10)
-        self.assertEqual(sum(len(v) for v in kept.values()), 5)
-
-    def test_never_grows(self):
-        cur = {"a": [0], "b": [1, 2, 3, 4, 5, 6, 7, 8, 9]}
-        t = pause_targets(cur, {"a": 90, "b": 10}, 5)
-        self.assertLessEqual(t["a"], 1)
-        self.assertLessEqual(sum(t.values()), 5)
-
-    def test_agent_without_cores(self):
-        t = pause_targets({"a": [0, 1], "b": []}, {"a": 1, "b": 1}, 5)
-        self.assertEqual(t, {"a": 2, "b": 0})
 
 
 class Affinity(unittest.TestCase):

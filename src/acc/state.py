@@ -1,4 +1,4 @@
-"""The registry: agents, their allocations, policy, pause snapshot and event log.
+"""The registry: agents, their allocations, policy, pause state and event log.
 
 One JSON file guarded by an flock, so the CLI and the monitor can both write.
 Location: $ACC_STATE_DIR, else $XDG_STATE_HOME/acc, else ~/.local/state/acc.
@@ -17,13 +17,12 @@ from pathlib import Path
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 DEFAULT_POLICY = {
-    "pause_keep_cores": 5,      # cores agents keep in total while paused
     "gpu_grace_seconds": 20,    # SIGTERM -> SIGKILL delay when GPU access is revoked
     "monitor_interval": 5,      # seconds between monitor passes
     "gpu_pool_mib": 5120,       # VRAM split by weight on `rebalance --gpu` (rest is left for the desktop)
     "desktop_cpus": "",         # CPUs (cpulist) kept free of agents while the user is at the desktop
     "desktop_idle_minutes": 30.0,  # no input for this long = user away (monitor restart applies changes)
-    "game_names": "Wow.exe,SlayTheSpire2",  # games pinned to agent-free CPUs while paused (plus Lutris/Steam game trees)
+    "power_mode_cmd": "",       # run with the power mode appended when it changes (default/away/agent-gpu/gaming); "" = off
 }
 
 
